@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+MENU="/usr/local/bin/pixel-relay-menu"
+RELAY="/usr/local/bin/pixel-relay"
+
+usage() {
+  cat <<'HELP'
+Pixel Relay shortcut
+
+Usage:
+  en              open menu
+  en menu         open menu
+  en s|status     show status
+  en run          run one batch
+  en log          show logs
+  en cron         show crontab
+  en start        schedule every 30 minutes
+  en stop         pause schedule
+  en safe         set AUTO_CLEANUP=0
+  en unsafe       set AUTO_CLEANUP=1
+  en help         show help
+HELP
+}
+
+case "${1:-menu}" in
+  menu|m) "$MENU" ;;
+  s|status) "$RELAY" status ;;
+  run|r) "$RELAY" run ;;
+  log|logs) tail -n 120 /var/log/pixel_relay.log 2>/dev/null || true; echo; tail -n 120 /var/log/pixel_relay_cron.log 2>/dev/null || true ;;
+  cron) crontab -l ;;
+  start) (crontab -l 2>/dev/null | grep -v 'pixel-relay run' | grep -v 'pixel_relay.sh run'; echo '*/30 * * * * /usr/local/bin/pixel-relay run >> /var/log/pixel_relay_cron.log 2>&1') | crontab -; echo "Scheduled every 30 minutes." ;;
+  stop|pause) crontab -l 2>/dev/null | grep -v 'pixel-relay run' | grep -v 'pixel_relay.sh run' | crontab -; echo "Schedule paused." ;;
+  safe) "$RELAY" safe-on ;;
+  unsafe|safe-off) "$RELAY" safe-off ;;
+  help|-h|--help) usage ;;
+  *) echo "Unknown command: $1"; usage; exit 1 ;;
+esac

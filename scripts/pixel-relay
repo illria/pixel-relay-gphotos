@@ -1,0 +1,475 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+CONFIG_FILE="${PIXEL_RELAY_CONFIG:-/etc/pixel-relay.conf}"
+
+if [ -f "$CONFIG_FILE" ]; then
+  # shellcheck source=/etc/pixel-relay.conf
+  . "$CONFIG_FILE"
+else
+  echo "Config not found: $CONFIG_FILE" >&2
+  echo "Copy config/pixel-relay.conf.example to /etc/pixel-relay.conf and edit it." >&2
+  exit 1
+fi
+
+SRC_ROOT="${SRC_ROOT:-/vol1/1000/Android/MobileBackup}"
+QUEUE_ROOT="${QUEUE_ROOT:-/vol1/1000/pixel_backup/RelayUpload}"
+PIXEL_ROOT="${PIXEL_ROOT:-/data/data/com.termux/files/home/storage/shared/pixel_nas/RelayUpload}"
+STATE_DIR="${STATE_DIR:-/vol1/1000/pixel_relay_state}"
+BATCH_STATE_DIR="$STATE_DIR/batches"
+DONE_FILE="$STATE_DIR/done_files.keys"
+ACTIVE_FILE="$STATE_DIR/active_files.keys"
+
+PIXEL_HOST="${PIXEL_HOST:-}"
+PIXEL_PORT="${PIXEL_PORT:-8022}"
+PIXEL_USER="${PIXEL_USER:-}"
+
+MIN_PIXEL_FREE_MB="${MIN_PIXEL_FREE_MB:-18000}"
+CRITICAL_PIXEL_FREE_MB="${CRITICAL_PIXEL_FREE_MB:-8000}"
+MAX_QUEUE_MB="${MAX_QUEUE_MB:-12000}"
+BATCH_MAX_MB="${BATCH_MAX_MB:-6000}"
+BATCH_MAX_FILES="${BATCH_MAX_FILES:-3000}"
+MAX_NEW_BATCHES_PER_RUN="${MAX_NEW_BATCHES_PER_RUN:-1}"
+KEEP_DAYS="${KEEP_DAYS:-30}"
+AUTO_CLEANUP="${AUTO_CLEANUP:-0}"
+
+LOG_FILE="${LOG_FILE:-/var/log/pixel_relay.log}"
+CRON_LOG_FILE="${CRON_LOG_FILE:-/var/log/pixel_relay_cron.log}"
+LOCK_FILE="${LOCK_FILE:-/tmp/pixel_relay.lock}"
+
+mkdir -p "$STATE_DIR" "$BATCH_STATE_DIR" "$QUEUE_ROOT"
+touch "$DONE_FILE" "$ACTIVE_FILE"
+
+log() {
+  echo "[$(date '+%F %T')] $*" | tee -a "$LOG_FILE"
+}
+
+need_pixel_config() {
+  if [ -z "$PIXEL_HOST" ] || [ -z "$PIXEL_USER" ]; then
+    echo "PIXEL_HOST or PIXEL_USER is empty. Edit $CONFIG_FILE." >&2
+    return 1
+  fi
+}
+
+ssh_pixel() {
+  need_pixel_config || return 1
+  ssh -p "$PIXEL_PORT" \
+    -o BatchMode=yes \
+    -o ConnectTimeout=8 \
+    -o ServerAliveInterval=15 \
+    -o ServerAliveCountMax=2 \
+    -o StrictHostKeyChecking=no \
+    "$PIXEL_USER@$PIXEL_HOST" "$@"
+}
+
+shell_quote() {
+  printf "%q" "$1"
+}
+
+get_pixel_free_mb() {
+  ssh_pixel 'df -k /storage/emulated/0 | awk "NR==2 {print int(\$4/1024)}"' 2>/dev/null || echo 0
+}
+
+get_queue_mb() {
+  du -sm "$QUEUE_ROOT" 2>/dev/null | awk '{print $1}'
+}
+
+mb_to_gb() {
+  awk "BEGIN {printf \"%.1f\", (${1:-0})/1024}"
+}
+
+fix_acl() {
+  setfacl -m u:verysync:--x /vol1 2>/dev/null || true
+  setfacl -m u:verysync:--x /vol1/1000 2>/dev/null || true
+  setfacl -R -m u:verysync:rX "$(dirname "$QUEUE_ROOT")" 2>/dev/null || true
+}
+
+is_media_file() {
+  local lower
+  lower="$(printf "%s" "$1" | tr 'A-Z' 'a-z')"
+  case "$lower" in
+    *.jpg|*.jpeg|*.png|*.gif|*.webp|*.heic|*.heif|*.dng|*.tif|*.tiff|*.bmp) return 0 ;;
+    *.mp4|*.mov|*.m4v|*.avi|*.mkv|*.3gp|*.mts|*.m2ts|*.hevc) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+is_excluded_path() {
+  local rel="$1"
+  case "$rel" in
+    */Temporary/*|Temporary/*) return 0 ;;
+    */.@#local/*|.@#local/*) return 0 ;;
+    */@eaDir/*|@eaDir/*) return 0 ;;
+    */'#recycle'/*|'#recycle'/*) return 0 ;;
+    */.DS_Store|.DS_Store) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+file_key() {
+  local abs="$1" rel size mtime
+  rel="${abs#$SRC_ROOT/}"
+  size="$(stat -c '%s' "$abs" 2>/dev/null || echo 0)"
+  mtime="$(stat -c '%Y' "$abs" 2>/dev/null || echo 0)"
+  printf "%s|%s|%s" "$rel" "$size" "$mtime"
+}
+
+is_done_key() {
+  grep -Fqx "$1" "$DONE_FILE" 2>/dev/null
+}
+
+is_active_key() {
+  grep -Fqx "$1" "$ACTIVE_FILE" 2>/dev/null
+}
+
+rebuild_active_file() {
+  mkdir -p "$BATCH_STATE_DIR"
+  : > "$ACTIVE_FILE"
+  find "$BATCH_STATE_DIR" -name "manifest.tsv" -type f 2>/dev/null | while read -r manifest; do
+    cut -f1 "$manifest" >> "$ACTIVE_FILE"
+  done
+  sort -u "$ACTIVE_FILE" -o "$ACTIVE_FILE" 2>/dev/null || true
+}
+
+remote_prepare() {
+  local q
+  q="$(shell_quote "$PIXEL_ROOT")"
+  ssh_pixel "mkdir -p -- $q" 2>/dev/null || true
+}
+
+cleanup_batch_dir() {
+  local batch_state="$1" mark_done="$2" manifest batch_id remote_path quoted_remote
+  manifest="$batch_state/manifest.tsv"
+  [ -f "$manifest" ] || { rm -rf "$batch_state"; return 0; }
+  batch_id="$(basename "$batch_state")"
+
+  log "Remove batch: $batch_id, mark_done=$mark_done"
+  rm -rf "$QUEUE_ROOT/$batch_id"
+
+  remote_path="$PIXEL_ROOT/$batch_id"
+  quoted_remote="$(shell_quote "$remote_path")"
+  ssh_pixel "rm -rf -- $quoted_remote" 2>/dev/null || true
+
+  if [ "$mark_done" = "yes" ]; then
+    cut -f1 "$manifest" >> "$DONE_FILE"
+    sort -u "$DONE_FILE" -o "$DONE_FILE" 2>/dev/null || true
+  fi
+
+  rm -rf "$batch_state"
+  rebuild_active_file
+}
+
+cleanup_old_batches() {
+  mkdir -p "$BATCH_STATE_DIR"
+  log "Cleanup batches older than ${KEEP_DAYS} days"
+  find "$BATCH_STATE_DIR" -mindepth 1 -name "meta" -type f -mtime +"$KEEP_DAYS" 2>/dev/null | while read -r meta; do
+    cleanup_batch_dir "$(dirname "$meta")" "yes"
+  done
+}
+
+emergency_cleanup_if_needed() {
+  local free_mb="$1"
+  if [ "$free_mb" -le 0 ]; then
+    log "Pixel free is 0 or unknown. Skip emergency cleanup."
+    return 0
+  fi
+  if [ "$free_mb" -lt "$CRITICAL_PIXEL_FREE_MB" ]; then
+    log "Pixel free critical: ${free_mb}MB. Emergency cleanup disabled for safety."
+    return 0
+  fi
+  return 0
+}
+
+stage_one_batch() {
+  local pixel_free_mb queue_mb can_add_mb remaining_queue_mb
+  local batch_id batch_state batch_queue manifest
+  local current_mb=0 count=0
+
+  rebuild_active_file
+  pixel_free_mb="$(get_pixel_free_mb)"
+  queue_mb="$(get_queue_mb)"
+
+  log "Pixel free: ${pixel_free_mb}MB, queue: ${queue_mb}MB"
+
+  if [ "$pixel_free_mb" -le 0 ]; then
+    log "Cannot connect to Pixel SSH. Stop."
+    return 0
+  fi
+  if [ "$pixel_free_mb" -lt "$MIN_PIXEL_FREE_MB" ]; then
+    log "Pixel free below MIN_PIXEL_FREE_MB. Stop."
+    return 0
+  fi
+  if [ "$queue_mb" -ge "$MAX_QUEUE_MB" ]; then
+    log "Queue reached MAX_QUEUE_MB. Stop."
+    return 0
+  fi
+
+  can_add_mb=$(( pixel_free_mb - MIN_PIXEL_FREE_MB ))
+  [ "$can_add_mb" -gt "$BATCH_MAX_MB" ] && can_add_mb="$BATCH_MAX_MB"
+  remaining_queue_mb=$(( MAX_QUEUE_MB - queue_mb ))
+  [ "$can_add_mb" -gt "$remaining_queue_mb" ] && can_add_mb="$remaining_queue_mb"
+
+  if [ "$can_add_mb" -le 512 ]; then
+    log "Available staging size too small: ${can_add_mb}MB. Stop."
+    return 0
+  fi
+
+  batch_id="batch_$(date '+%Y%m%d_%H%M%S')"
+  batch_state="$BATCH_STATE_DIR/$batch_id"
+  batch_queue="$QUEUE_ROOT/$batch_id"
+  manifest="$batch_state/manifest.tsv"
+
+  mkdir -p "$batch_state" "$batch_queue"
+  remote_prepare
+
+  log "Create structured batch: $batch_id, limit=${can_add_mb}MB, max_files=${BATCH_MAX_FILES}"
+
+  while IFS= read -r -d '' abs; do
+    rel="${abs#$SRC_ROOT/}"
+    is_excluded_path "$rel" && continue
+    is_media_file "$rel" || continue
+
+    key="$(file_key "$abs")"
+    is_done_key "$key" && continue
+    is_active_key "$key" && continue
+
+    size_bytes="$(stat -c '%s' "$abs" 2>/dev/null || echo 0)"
+    size_mb=$(( (size_bytes + 1048575) / 1048576 ))
+
+    [ "$count" -ge "$BATCH_MAX_FILES" ] && break
+    if [ "$size_mb" -gt "$can_add_mb" ]; then
+      log "Skip huge file over batch limit: $rel ${size_mb}MB"
+      continue
+    fi
+    [ $((current_mb + size_mb)) -gt "$can_add_mb" ] && break
+
+    mkdir -p "$batch_queue/$(dirname "$rel")"
+    if ln "$abs" "$batch_queue/$rel" 2>/dev/null; then
+      printf "%s\t%s\t%s\n" "$key" "$rel" "$size_bytes" >> "$manifest"
+      printf "%s\n" "$key" >> "$ACTIVE_FILE"
+      current_mb=$((current_mb + size_mb))
+      count=$((count + 1))
+    else
+      log "Hardlink failed, skip: $rel"
+    fi
+  done < <(
+    find "$SRC_ROOT" \
+      \( -name "Temporary" -o -name ".@#local" -o -name "@eaDir" -o -name "#recycle" \) -prune \
+      -o -type f -print0 2>/dev/null
+  )
+
+  if [ "$count" -eq 0 ]; then
+    log "No new files to stage."
+    rm -rf "$batch_state" "$batch_queue"
+    rebuild_active_file
+    return 0
+  fi
+
+  cat > "$batch_state/meta" <<META
+batch_id=$batch_id
+queued_at=$(date '+%F %T')
+file_count=$count
+size_mb=$current_mb
+keep_days=$KEEP_DAYS
+queue_path=$batch_queue
+pixel_path=$PIXEL_ROOT/$batch_id
+META
+
+  sort -u "$ACTIVE_FILE" -o "$ACTIVE_FILE" 2>/dev/null || true
+  fix_acl
+  log "Batch staged: $batch_id, files=$count, size=${current_mb}MB"
+}
+
+status() {
+  local free_mb free_gb queue_mb queue_gb active_count done_count
+  free_mb="$(get_pixel_free_mb)"
+  free_gb="$(mb_to_gb "$free_mb")"
+  queue_mb="$(get_queue_mb)"
+  queue_gb="$(mb_to_gb "$queue_mb")"
+  active_count="$(find "$BATCH_STATE_DIR" -mindepth 1 -maxdepth 1 -type d -name 'batch_*' 2>/dev/null | wc -l | awk '{print $1}')"
+  done_count="$(wc -l "$DONE_FILE" 2>/dev/null | awk '{print $1}')"
+
+  echo "========== Pixel Relay Status =========="
+  echo "NAS original library: $SRC_ROOT"
+  echo "NAS upload queue:     $QUEUE_ROOT"
+  echo "Pixel receive dir:    $PIXEL_ROOT"
+  echo "State dir:            $STATE_DIR"
+  echo
+  echo "Pixel free:           ${free_mb} MB (${free_gb} GB)"
+  echo "Queue size:           ${queue_mb} MB (${queue_gb} GB)"
+  echo "Active batches:       ${active_count}"
+  echo "Done file records:    ${done_count}"
+  echo
+  echo "Limits:"
+  echo "  BATCH_MAX_MB=$BATCH_MAX_MB"
+  echo "  BATCH_MAX_FILES=$BATCH_MAX_FILES"
+  echo "  MAX_QUEUE_MB=$MAX_QUEUE_MB"
+  echo "  MIN_PIXEL_FREE_MB=$MIN_PIXEL_FREE_MB"
+  echo "  KEEP_DAYS=$KEEP_DAYS"
+  echo "  AUTO_CLEANUP=$AUTO_CLEANUP"
+  echo
+  if [ "$free_mb" -le 0 ]; then
+    echo "Human status: WARNING - Pixel SSH/free-space check failed. No new batch will be staged."
+  elif [ "$free_mb" -lt "$MIN_PIXEL_FREE_MB" ]; then
+    echo "Human status: WARNING - Pixel space is below the configured minimum."
+  elif [ "$queue_mb" -ge "$MAX_QUEUE_MB" ]; then
+    echo "Human status: Queue is full. Confirm Google Photos backup, then finish or cancel a batch."
+  elif [ "$active_count" -eq 0 ] && [ "$queue_mb" -eq 0 ]; then
+    echo "Human status: Ready. You can run one batch."
+  else
+    echo "Human status: Running. Wait for VerySync and Google Photos, then finish completed batches."
+  fi
+  echo
+  echo "Active batch details:"
+  find "$BATCH_STATE_DIR" -name "meta" -type f 2>/dev/null | sort | while read -r meta; do
+    batch_state="$(dirname "$meta")"
+    batch_id="$(basename "$batch_state")"
+    echo "--- $batch_id"
+    cat "$meta"
+    echo -n "queue_size="
+    du -sh "$QUEUE_ROOT/$batch_id" 2>/dev/null | awk '{print $1}' || echo "missing"
+  done
+  echo "========================================"
+}
+
+doctor() {
+  log "Doctor check"
+  echo "Check Pixel SSH:"
+  ssh_pixel 'echo ok && df -h /storage/emulated/0 && mkdir -p "$HOME/storage/shared/pixel_nas/RelayUpload" && ls -ld "$HOME/storage/shared/pixel_nas/RelayUpload"' || true
+  echo
+  echo "Check verysync access:"
+  runuser -u verysync -- ls -la "$(dirname "$QUEUE_ROOT")" || true
+  echo
+  echo "Check hardlink:"
+  mkdir -p "$QUEUE_ROOT"
+  test_src="$SRC_ROOT/.relay_hardlink_test_src"
+  test_dst="$QUEUE_ROOT/.relay_hardlink_test_dst"
+  echo test > "$test_src"
+  if ln "$test_src" "$test_dst" 2>/dev/null; then
+    stat -c '%i %h %n' "$test_src" "$test_dst"
+    rm -f "$test_src" "$test_dst"
+    echo "hardlink ok"
+  else
+    rm -f "$test_src" "$test_dst"
+    echo "hardlink failed"
+  fi
+}
+
+run_main() {
+  exec 9>"$LOCK_FILE"
+  if ! flock -n 9; then
+    echo "Another pixel-relay run is already active."
+    return 0
+  fi
+
+  mkdir -p "$QUEUE_ROOT" "$BATCH_STATE_DIR"
+  log "===== Run start ====="
+  pixel_free_mb="$(get_pixel_free_mb)"
+  log "Pixel free before cleanup: ${pixel_free_mb}MB"
+
+  if [ "$pixel_free_mb" -le 0 ]; then
+    log "Cannot read Pixel free space. Skip this run for safety."
+    log "===== Run end ====="
+    return 0
+  fi
+
+  emergency_cleanup_if_needed "$pixel_free_mb"
+  if [ "${AUTO_CLEANUP:-0}" = "1" ]; then
+    cleanup_old_batches
+  else
+    log "AUTO_CLEANUP disabled, skip cleanup"
+  fi
+
+  i=1
+  while [ "$i" -le "$MAX_NEW_BATCHES_PER_RUN" ]; do
+    stage_one_batch
+    i=$((i + 1))
+  done
+  log "===== Run end ====="
+}
+
+finish_batch() {
+  local batch_id="$1"
+  if [ "$batch_id" = "--all" ]; then
+    for b in "$BATCH_STATE_DIR"/batch_*; do
+      [ -d "$b" ] || continue
+      cleanup_batch_dir "$b" "yes"
+    done
+  else
+    cleanup_batch_dir "$BATCH_STATE_DIR/$batch_id" "yes"
+  fi
+}
+
+cancel_batch() {
+  local batch_id="$1"
+  if [ "$batch_id" = "--all" ]; then
+    for b in "$BATCH_STATE_DIR"/batch_*; do
+      [ -d "$b" ] || continue
+      cleanup_batch_dir "$b" "no"
+    done
+  else
+    cleanup_batch_dir "$BATCH_STATE_DIR/$batch_id" "no"
+  fi
+}
+
+clear_queue() {
+  rm -rf "$QUEUE_ROOT"/*
+  rm -rf "$BATCH_STATE_DIR"/*
+  : > "$ACTIVE_FILE"
+  ssh_pixel "rm -rf \"${PIXEL_ROOT}\"/* && mkdir -p \"${PIXEL_ROOT}\"" 2>/dev/null || true
+  echo "Queue cleared without marking done."
+}
+
+safe_on() {
+  if grep -q '^AUTO_CLEANUP=' "$CONFIG_FILE"; then
+    sed -i 's/^AUTO_CLEANUP=.*/AUTO_CLEANUP=0/' "$CONFIG_FILE"
+  else
+    echo 'AUTO_CLEANUP=0' >> "$CONFIG_FILE"
+  fi
+  echo "Safe mode enabled: AUTO_CLEANUP=0."
+}
+
+safe_off() {
+  if grep -q '^AUTO_CLEANUP=' "$CONFIG_FILE"; then
+    sed -i 's/^AUTO_CLEANUP=.*/AUTO_CLEANUP=1/' "$CONFIG_FILE"
+  else
+    echo 'AUTO_CLEANUP=1' >> "$CONFIG_FILE"
+  fi
+  echo "Safe mode disabled: AUTO_CLEANUP=1. Batches may auto-delete after KEEP_DAYS."
+}
+
+usage() {
+  cat <<HELP
+Usage: pixel-relay <command>
+
+Commands:
+  run              Stage one batch if Pixel space and queue limits allow it
+  status           Show human-readable state
+  doctor           Test SSH, VerySync ACL, and hardlink support
+  fix-acl          Grant VerySync read access to the queue
+  cleanup          Auto-clean old batches if AUTO_CLEANUP=1 logic is used manually
+  finish <batch>   Mark one batch as done and delete NAS/Pixel queue copy
+  finish --all     Mark all active batches as done and delete them
+  cancel <batch>   Delete one active batch without marking done; it will be retried later
+  cancel --all     Delete all active batches without marking done
+  clear            Clear current queue without marking done
+  safe-on          Set AUTO_CLEANUP=0
+  safe-off         Set AUTO_CLEANUP=1
+  help             Show this help
+HELP
+}
+
+case "${1:-help}" in
+  run) run_main ;;
+  status) status ;;
+  doctor) doctor ;;
+  fix-acl) fix_acl ;;
+  cleanup) cleanup_old_batches ;;
+  finish) finish_batch "${2:---all}" ;;
+  cancel) cancel_batch "${2:---all}" ;;
+  clear) clear_queue ;;
+  safe-on) safe_on ;;
+  safe-off) safe_off ;;
+  help|-h|--help) usage ;;
+  *) echo "Unknown command: $1" >&2; usage; exit 1 ;;
+esac

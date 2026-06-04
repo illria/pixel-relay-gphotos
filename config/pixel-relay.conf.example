@@ -1,0 +1,39 @@
+# Pixel Relay configuration
+# Copy this file to /etc/pixel-relay.conf and edit it before running.
+
+# NAS original photo library. Pixel Relay only reads this path and never deletes from it.
+SRC_ROOT="/vol1/1000/Android/MobileBackup"
+
+# NAS relay queue. This folder should be the VerySync/NAS sync folder, or a subfolder inside it.
+QUEUE_ROOT="/vol1/1000/pixel_backup/RelayUpload"
+
+# Pixel local receive folder, as seen from Termux SSH.
+# After running termux-setup-storage, this usually maps to /storage/emulated/0/pixel_nas/RelayUpload.
+PIXEL_ROOT="/data/data/com.termux/files/home/storage/shared/pixel_nas/RelayUpload"
+
+# State files on NAS. Do not put this inside QUEUE_ROOT.
+STATE_DIR="/vol1/1000/pixel_relay_state"
+
+# Pixel SSH connection. Use SSH key login; do not store passwords here.
+PIXEL_HOST="192.168.x.x"
+PIXEL_PORT="8022"
+PIXEL_USER="u0_aXXX"
+
+# Safety and batching. Units are MB unless noted.
+MIN_PIXEL_FREE_MB=18000
+CRITICAL_PIXEL_FREE_MB=8000
+MAX_QUEUE_MB=12000
+BATCH_MAX_MB=6000
+BATCH_MAX_FILES=3000
+MAX_NEW_BATCHES_PER_RUN=1
+KEEP_DAYS=30
+
+# Recommended: 0.
+# 0 = never auto-delete batches; user confirms in menu after Google Photos says backup complete.
+# 1 = delete batches automatically after KEEP_DAYS. Only enable when you fully trust the workflow.
+AUTO_CLEANUP=0
+
+# Logs
+LOG_FILE="/var/log/pixel_relay.log"
+CRON_LOG_FILE="/var/log/pixel_relay_cron.log"
+LOCK_FILE="/tmp/pixel_relay.lock"

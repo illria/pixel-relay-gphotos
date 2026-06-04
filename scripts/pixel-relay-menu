@@ -1,0 +1,192 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+CONFIG_FILE="${PIXEL_RELAY_CONFIG:-/etc/pixel-relay.conf}"
+RELAY="${PIXEL_RELAY_BIN:-/usr/local/bin/pixel-relay}"
+LOG="/var/log/pixel_relay.log"
+CRON_LOG="/var/log/pixel_relay_cron.log"
+
+if [ -f "$CONFIG_FILE" ]; then
+  . "$CONFIG_FILE"
+fi
+
+get_config_var() {
+  local name="$1"
+  grep -E "^${name}=" "$CONFIG_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2- | sed 's/^"//;s/"$//' || true
+}
+
+set_config_var() {
+  local name="$1" value="$2"
+  if grep -qE "^${name}=" "$CONFIG_FILE" 2>/dev/null; then
+    sed -i "s#^${name}=.*#${name}=${value}#" "$CONFIG_FILE"
+  else
+    echo "${name}=${value}" >> "$CONFIG_FILE"
+  fi
+}
+
+pause_cron() {
+  crontab -l > "/root/crontab.bak.$(date +%Y%m%d_%H%M%S)" 2>/dev/null || true
+  crontab -l 2>/dev/null | grep -v 'pixel-relay run' | grep -v 'pixel_relay.sh run' | crontab -
+  echo "Pixel Relay automatic schedule paused."
+}
+
+set_cron() {
+  echo
+  echo "Automatic schedule:"
+  echo "1) Every 30 minutes"
+  echo "2) Every 60 minutes"
+  echo "3) Every 2 hours"
+  echo "4) Every day at 03:00"
+  echo "5) Custom cron expression"
+  read -rp "Choose: " c
+  case "$c" in
+    1) line='*/30 * * * * /usr/local/bin/pixel-relay run >> /var/log/pixel_relay_cron.log 2>&1' ;;
+    2) line='0 * * * * /usr/local/bin/pixel-relay run >> /var/log/pixel_relay_cron.log 2>&1' ;;
+    3) line='0 */2 * * * /usr/local/bin/pixel-relay run >> /var/log/pixel_relay_cron.log 2>&1' ;;
+    4) line='0 3 * * * /usr/local/bin/pixel-relay run >> /var/log/pixel_relay_cron.log 2>&1' ;;
+    5)
+      read -rp "Cron time expression, for example */30 * * * * : " expr
+      line="$expr /usr/local/bin/pixel-relay run >> /var/log/pixel_relay_cron.log 2>&1"
+      ;;
+    *) echo "Canceled."; return ;;
+  esac
+  crontab -l > "/root/crontab.bak.$(date +%Y%m%d_%H%M%S)" 2>/dev/null || true
+  (crontab -l 2>/dev/null | grep -v 'pixel-relay run' | grep -v 'pixel_relay.sh run'; echo "$line") | crontab -
+  echo "Schedule installed: $line"
+}
+
+list_batches() {
+  STATE_DIR="$(get_config_var STATE_DIR)"
+  STATE_DIR="${STATE_DIR:-/vol1/1000/pixel_relay_state}"
+  BATCH_STATE_DIR="$STATE_DIR/batches"
+  QUEUE_ROOT="$(get_config_var QUEUE_ROOT)"
+  echo
+  echo "Active batches:"
+  if ! find "$BATCH_STATE_DIR" -mindepth 1 -maxdepth 1 -type d -name 'batch_*' 2>/dev/null | grep -q .; then
+    echo "No active batch."
+    return 0
+  fi
+  i=1
+  for b in "$BATCH_STATE_DIR"/batch_*; do
+    [ -d "$b" ] || continue
+    batch_id="$(basename "$b")"
+    echo
+    echo "[$i] $batch_id"
+    [ -f "$b/meta" ] && cat "$b/meta"
+    echo -n "NAS queue size: "
+    du -sh "$QUEUE_ROOT/$batch_id" 2>/dev/null | awk '{print $1}' || echo "missing"
+    echo -n "File count: "
+    wc -l "$b/manifest.tsv" 2>/dev/null | awk '{print $1}' || echo "0"
+    i=$((i + 1))
+  done
+}
+
+choose_batch() {
+  STATE_DIR="$(get_config_var STATE_DIR)"
+  STATE_DIR="${STATE_DIR:-/vol1/1000/pixel_relay_state}"
+  BATCH_STATE_DIR="$STATE_DIR/batches"
+  mapfile -t batches < <(find "$BATCH_STATE_DIR" -mindepth 1 -maxdepth 1 -type d -name 'batch_*' -printf '%f\n' 2>/dev/null | sort)
+  if [ "${#batches[@]}" -eq 0 ]; then
+    echo "No active batch."
+    return 1
+  fi
+  echo
+  echo "Choose batch:"
+  i=1
+  for b in "${batches[@]}"; do
+    echo "[$i] $b"
+    i=$((i + 1))
+  done
+  echo "[a] all"
+  echo "[q] back"
+  read -rp "Input: " choice
+  if [ "$choice" = "q" ]; then return 1; fi
+  if [ "$choice" = "a" ]; then SELECTED_BATCHES=("${batches[@]}"); return 0; fi
+  if ! [[ "$choice" =~ ^[0-9]+$ ]]; then echo "Invalid."; return 1; fi
+  idx=$((choice - 1))
+  if [ "$idx" -lt 0 ] || [ "$idx" -ge "${#batches[@]}" ]; then echo "Invalid."; return 1; fi
+  SELECTED_BATCHES=("${batches[$idx]}")
+  return 0
+}
+
+edit_config() {
+  echo
+  echo "Current configuration:"
+  grep -E '^(MIN_PIXEL_FREE_MB|CRITICAL_PIXEL_FREE_MB|MAX_QUEUE_MB|BATCH_MAX_MB|BATCH_MAX_FILES|MAX_NEW_BATCHES_PER_RUN|KEEP_DAYS|AUTO_CLEANUP)=' "$CONFIG_FILE" || true
+  echo
+  echo "1) Batch max size BATCH_MAX_MB"
+  echo "2) Batch max file count BATCH_MAX_FILES"
+  echo "3) Queue max size MAX_QUEUE_MB"
+  echo "4) Pixel reserved free space MIN_PIXEL_FREE_MB"
+  echo "5) Batch retention days KEEP_DAYS"
+  echo "6) AUTO_CLEANUP"
+  echo "q) Back"
+  read -rp "Choose: " c
+  case "$c" in
+    1) read -rp "MB, for example 6000: " v; set_config_var BATCH_MAX_MB "$v" ;;
+    2) read -rp "File count, for example 3000: " v; set_config_var BATCH_MAX_FILES "$v" ;;
+    3) read -rp "MB, for example 12000: " v; set_config_var MAX_QUEUE_MB "$v" ;;
+    4) read -rp "MB, for example 18000: " v; set_config_var MIN_PIXEL_FREE_MB "$v" ;;
+    5) read -rp "Days, for example 30: " v; set_config_var KEEP_DAYS "$v" ;;
+    6) echo "0 = manual confirmation, recommended"; echo "1 = auto-delete after KEEP_DAYS"; read -rp "0 or 1: " v; set_config_var AUTO_CLEANUP "$v" ;;
+    q) return ;;
+    *) echo "Invalid."; return ;;
+  esac
+  echo "Updated."
+}
+
+show_logs() {
+  echo "===== pixel_relay.log ====="
+  tail -n 100 "$LOG" 2>/dev/null || true
+  echo
+  echo "===== pixel_relay_cron.log ====="
+  tail -n 100 "$CRON_LOG" 2>/dev/null || true
+}
+
+main_menu() {
+  while true; do
+    echo
+    echo "========== Pixel Relay 管理菜单 =========="
+    echo "1) 查看状态（带解释）"
+    echo "2) 手动运行一轮（生成下一批上传队列）"
+    echo "3) 查看当前批次"
+    echo "4) 标记批次已上传完成并删除（写入 done，不再重复传）"
+    echo "5) 取消批次，不标记完成（以后会重新传）"
+    echo "6) 清空当前队列，不标记完成（全部重试用）"
+    echo "7) 设置/修改自动计划（crontab）"
+    echo "8) 暂停自动计划"
+    echo "9) 修改参数"
+    echo "10) 查看日志"
+    echo "11) 开启安全模式（AUTO_CLEANUP=0，推荐）"
+    echo "12) 关闭安全模式（AUTO_CLEANUP=1，到期自动清理）"
+    echo "0) 退出"
+    echo "========================================="
+    read -rp "选择: " choice
+    case "$choice" in
+      1) "$RELAY" status ;;
+      2) "$RELAY" run ;;
+      3) list_batches ;;
+      4)
+        if choose_batch; then
+          for b in "${SELECTED_BATCHES[@]}"; do "$RELAY" finish "$b"; done
+        fi
+        ;;
+      5)
+        if choose_batch; then
+          for b in "${SELECTED_BATCHES[@]}"; do "$RELAY" cancel "$b"; done
+        fi
+        ;;
+      6) read -rp "Type YES to clear queue without marking done: " ok; [ "$ok" = "YES" ] && "$RELAY" clear || echo "Canceled." ;;
+      7) set_cron ;;
+      8) pause_cron ;;
+      9) edit_config ;;
+      10) show_logs ;;
+      11) "$RELAY" safe-on ;;
+      12) "$RELAY" safe-off ;;
+      0) exit 0 ;;
+      *) echo "Invalid." ;;
+    esac
+  done
+}
+
+main_menu
